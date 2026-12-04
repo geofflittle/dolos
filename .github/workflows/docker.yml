@@ -7,8 +7,12 @@ on:
       - "leios-musashi-*"
 
 jobs:
-  test:
-    uses: ./.github/workflows/test.yml
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      # cargo deny and the all-features tests are left out of ci-passed until they pass.
+      skip-deny: true
+      skip-all-features: true
 
   judge:
     runs-on: ubuntu-latest
@@ -115,7 +119,7 @@ jobs:
 
   ci-passed:
     if: always()
-    needs: [build, test, judge, pallas-ci]
+    needs: [build, ci, judge, pallas-ci]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@v1.3.0
@@ -125,7 +129,7 @@ jobs:
   docker:
     if: github.repository == 'SundaeSwap-finance/dolos' && (github.ref == 'refs/heads/leios-musashi' || startsWith(github.ref, 'refs/tags/leios-musashi-'))
     runs-on: ubuntu-latest
-    needs: [build, test, judge, pallas-ci]
+    needs: [ci-passed]
 
     permissions:
       contents: read

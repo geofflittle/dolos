@@ -5,12 +5,22 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      skip-deny:
+        description: Whether the cargo deny job is left out.
+        type: boolean
+        default: false
+      skip-all-features:
+        description: Whether the all features test job is left out.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -61,6 +71,7 @@ jobs:
 
   deny:
     name: cargo deny (advisories, bans)
+    if: ${{ !inputs.skip-deny }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +97,7 @@ jobs:
   # default-features run. Remove the exclusions once the fixtures build
   # epoch-coherent domains (see AGENTS.md, "Code Verification Requirements").
   all-features:
+    if: ${{ !inputs.skip-all-features }}
     uses: ./.github/workflows/test.yml
     with:
       cargo-args: --all-features --exclude dolos-minibf --exclude dolos-minikupo --exclude dolos-trp
