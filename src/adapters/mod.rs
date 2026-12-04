@@ -115,8 +115,7 @@ impl Domain for DomainAdapter {
         // TODO: do a more thorough analysis to understand if this approach is
         // susceptible to race conditions. Things to explore:
         // - a mutex to block the sending of events while gathering the replay.
-        // - storing the previous block hash in the db to use for consistency
-        //   checks.
+        // - storing the previous block hash in the db to use for consistency checks.
 
         // We first create the receiver so that the subscriber internal
         // ring-buffer position is defined.
