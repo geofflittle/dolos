@@ -109,10 +109,11 @@ ref_of() { git -C "$server/$1.git" rev-parse -q --verify "refs/heads/$2"; }
 # are the lines of checks/<sha>, "status conclusion completed_at" with "-" for none, and FAIL makes the read fail.
 # The completed runs of the workflow are the lines of runs, "id conclusion created_at" newest first, FAIL makes the read
 # fail, and logs/<id> is the log of run <id> as gh run view prints it. push/<token> is what the repository read with that
-# token says of push, a failed read when absent. moves/<repo>/<branch> holds a count of head reads, and the read that
-# brings it to zero moves the branch on by one commit after answering. Every call is logged with its token.
+# token says of push, a failed read when absent. moves/<repo>/<branch> and rewinds/<repo>/<branch> each hold a count of
+# head reads, and the read that brings it to zero moves the branch on by one commit, or back to its parent, after
+# answering. Every call is logged with its token.
 export FAKE="$t/fake"
-mkdir -p "$FAKE/bin" "$FAKE/checks" "$FAKE/push" "$FAKE/moves" "$FAKE/logs"
+mkdir -p "$FAKE/bin" "$FAKE/checks" "$FAKE/push" "$FAKE/moves" "$FAKE/rewinds" "$FAKE/logs"
 cat > "$FAKE/bin/gh" <<'GH'
 #!/usr/bin/env bash
 printf '%s GH_TOKEN=%s\n' "$*" "${GH_TOKEN:-}" >> "$FAKE/calls"
@@ -127,15 +128,20 @@ while [ $# -gt 0 ]; do
     *) path=$1; shift ;;
   esac
 done
-# Moves branch $2 of repository $1 on by one commit when this read brings its count to zero.
+# Moves branch $2 of repository $1 on by one commit, or back to its parent, when this read brings a count to zero.
 after_read() {
-  local f="$FAKE/moves/$1/$2" left bare="$GIT_SERVER/$1.git" old new
-  [ -f "$f" ] || return 0
-  left=$(($(cat "$f") - 1)); echo "$left" > "$f"
-  [ "$left" -eq 0 ] || return 0
-  old=$(git -C "$bare" rev-parse "refs/heads/$2")
-  new=$(git -C "$bare" -c user.name=t -c user.email=t@t commit-tree -p "$old" -m moved "$old^{tree}")
-  git -C "$bare" update-ref "refs/heads/$2" "$new"
+  local f left bare="$GIT_SERVER/$1.git" old new
+  for f in "$FAKE/moves/$1/$2" "$FAKE/rewinds/$1/$2"; do
+    [ -f "$f" ] || continue
+    left=$(($(cat "$f") - 1)); echo "$left" > "$f"
+    [ "$left" -eq 0 ] || continue
+    old=$(git -C "$bare" rev-parse "refs/heads/$2")
+    case $f in
+      "$FAKE"/moves/*) new=$(git -C "$bare" -c user.name=t -c user.email=t@t commit-tree -p "$old" -m moved "$old^{tree}") ;;
+      *) new=$(git -C "$bare" rev-parse "$old^") ;;
+    esac
+    git -C "$bare" update-ref "refs/heads/$2" "$new"
+  done
 }
 body() {
   local r repo b s f sha
@@ -337,6 +343,11 @@ holds apply-refused-fast-forward-unmoved "$t/out" test "$T1" != "$C0"
 git -C "$server/up/dolos.git" update-ref refs/heads/leios-musashi "$T0"
 echo 1 > "$FAKE/moves/up/dolos/leios-musashi"
 check apply-moved-before-push "$(pin)" pass "$t/out" "VERDICT pin: MOVED up/dolos@leios-musashi moved from $T0 to"
+git -C "$server/up/dolos.git" update-ref refs/heads/leios-musashi "$T0"
+mkdir -p "$FAKE/rewinds/up/dolos"
+echo 2 > "$FAKE/rewinds/up/dolos/leios-musashi"
+check apply-rewound-before-push "$(pin)" pass "$t/out" "VERDICT pin: MOVED up/dolos@leios-musashi refused the fast forward to $C0"
+holds apply-rewound-before-push-unmoved "$t/out" test "$(ref_of up/dolos leios-musashi)" = "$B0"
 git -C "$server/up/dolos.git" update-ref refs/heads/leios-musashi "$T0"
 check apply-sent "$(pin)" pass "$t/out" "VERDICT pin: SENT $C0 to up/dolos@leios-musashi"
 holds apply-sent-dolos-moved "$t/out" test "$(ref_of up/dolos leios-musashi)" = "$C0"

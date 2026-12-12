@@ -49,12 +49,13 @@ trap 'rm -rf "$work"' EXIT
 repo="$work/dolos"
 git init -q "$repo"
 g() { git -C "$repo" "$@"; }
-# Pushes refspec $3 to repository URL $2 with token $1 and prints git's report.
+# Pushes refspec $3 to repository URL $2 with token $1 and the push options after it, and prints git's report.
 push() {
-  local auth
-  auth=$(printf 'x-access-token:%s' "$1" | base64 | tr -d '\n')
+  local auth token=$1 url=$2 refspec=$3
+  shift 3
+  auth=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-    g push --porcelain "$2" "$3" 2>&1
+    g push --porcelain "$@" "$url" "$refspec" 2>&1
 }
 
 if [ -n "${PALLAS_SHA:-}" ]; then
@@ -139,7 +140,7 @@ now=$(live_head "$dolos_repo" "$dolos_branch")
 [ "$can_push" = true ] || report "STOPPED the token for $dolos_repo cannot push: $can_push"
 g fetch -q "$server/$candidate_repo.git" "+refs/heads/$name:refs/candidate" 2>/dev/null || unresolved "commits of $candidate_repo@$name"
 [ "$(g rev-parse refs/candidate)" = "$c" ] || unresolved "$candidate_repo@$name moved from $c"
-if out=$(push "$DOLOS_PUSH_TOKEN" "$server/$dolos_repo.git" "$c:refs/heads/$dolos_branch"); then
+if out=$(push "$DOLOS_PUSH_TOKEN" "$server/$dolos_repo.git" "$c:refs/heads/$dolos_branch" "--force-with-lease=refs/heads/$dolos_branch:$t"); then
   verdict "SENT $c to $dolos"
   exit 0
 fi
