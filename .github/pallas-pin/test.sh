@@ -94,9 +94,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f0e2c6ed6606019b4e29e69dbaba95b11854410e5347d525002456dbbb786b6"
 EOF
 }
+dg commit -q --allow-empty -m base
 workspace "$P0" "$dl"
 dg add -A && dg commit -q -m t0
 T0=$(dg rev-parse HEAD)
+B0=$(dg rev-parse "$T0^")
 git clone -q --bare "$dl" "$server/up/dolos.git"
 git init -q --bare "$server/fork/dolos.git"
 
@@ -105,14 +107,16 @@ ref_of() { git -C "$server/$1.git" rev-parse -q --verify "refs/heads/$2"; }
 
 # The stand in for gh. Heads, commits and file contents come from the scratch server. The ci-passed check runs at a commit
 # are the lines of checks/<sha>, "status conclusion completed_at" with "-" for none, and FAIL makes the read fail.
-# The latest completed run of the workflow started at the time in last-run, and push/<token> is what the repository read
-# with that token says of push, a failed read when absent. moves/<repo>/<branch> holds a count of head reads, and the
-# read that brings it to zero moves the branch on by one commit after answering. Every call is logged with its token.
+# The completed runs of the workflow are the lines of runs, "id conclusion created_at" newest first, FAIL makes the read
+# fail, and logs/<id> is the log of run <id> as gh run view prints it. push/<token> is what the repository read with that
+# token says of push, a failed read when absent. moves/<repo>/<branch> holds a count of head reads, and the read that
+# brings it to zero moves the branch on by one commit after answering. Every call is logged with its token.
 export FAKE="$t/fake"
-mkdir -p "$FAKE/bin" "$FAKE/checks" "$FAKE/push" "$FAKE/moves"
+mkdir -p "$FAKE/bin" "$FAKE/checks" "$FAKE/push" "$FAKE/moves" "$FAKE/logs"
 cat > "$FAKE/bin/gh" <<'GH'
 #!/usr/bin/env bash
 printf '%s GH_TOKEN=%s\n' "$*" "${GH_TOKEN:-}" >> "$FAKE/calls"
+if [ "$1 $2" = "run view" ] && [ "$4 $6" = "-R --log" ]; then cat "$FAKE/logs/$3" 2>/dev/null; exit; fi
 [ "$1" = api ] || exit 1
 shift
 path="" filter=""
@@ -157,8 +161,9 @@ body() {
       r=${path#repos/}; repo=${r%%/contents/*}; f=${r#*/contents/}; s=${f#*\?ref=}; f=${f%%\?*}
       git -C "$GIT_SERVER/$repo.git" show "$s:$f" 2>/dev/null ;;
     repos/*/actions/workflows/*/runs*)
-      if [ -f "$FAKE/last-run" ]; then jq -n --arg c "$(cat "$FAKE/last-run")" '{workflow_runs: [{created_at: $c}]}'
-      else echo '{"workflow_runs":[]}'; fi ;;
+      [ "$(cat "$FAKE/runs" 2>/dev/null)" = FAIL ] && return 1
+      jq -R 'split(" ") | {id: (.[0] | tonumber), conclusion: .[1], created_at: .[2]}' "$FAKE/runs" 2>/dev/null \
+        | jq -s '{workflow_runs: .}' ;;
     *)
       [[ $path =~ ^repos/[^/]+/[^/]+$ ]] || return 1
       f="$FAKE/push/${GH_TOKEN:-none}"
@@ -194,6 +199,14 @@ not() { ! "$@"; }
 # Prints how many lines of file $2 at commit $1 of fork/dolos hold the text $3.
 count_in() { git -C "$server/fork/dolos.git" show "$1:$2" | grep -cF -- "$3"; }
 green() { echo "completed success 2026-12-12T10:00:00Z" > "$FAKE/checks/$1"; }
+# Records a completed run, newest of all, with conclusion $1 and the last output of pin.sh as the log of its Pin step.
+ran() {
+  local id
+  id=$(($(cat "$FAKE/runs" 2>/dev/null | wc -l) + 1))
+  awk '{ print "Pin\tPin\t2026-12-12T12:00:00.0000000Z " $0 }' "$t/out" > "$FAKE/logs/$id"
+  { echo "$id $1 2026-12-12T12:00:00Z"; cat "$FAKE/runs" 2>/dev/null; } > "$FAKE/runs.next"
+  mv "$FAKE/runs.next" "$FAKE/runs"
+}
 
 export PALLAS=up/pallas@leios-musashi DOLOS=up/dolos@leios-musashi CANDIDATE_REPO=fork/dolos WORKFLOW=pallas-pin.yml
 export GIT_SERVER="$server" CANDIDATE_PUSH_TOKEN=candidate-token DOLOS_PUSH_TOKEN=dolos-token EVENT=schedule
@@ -233,12 +246,29 @@ echo moves-other > "$FAKE/cargo-mode"
 check lock-moves-other "$(pin)" fail "$t/out" "VERDICT pin: STOPPED the pin of pallas $P1 moves Cargo.lock entries other than pallas at $T0"
 holds lock-moves-other-diff "$t/out" grep -qF 'version = "1.0.220"' "$t/out"
 holds lock-moves-other-no-candidate "$t/out" test -z "$(ref_of fork/dolos "$NAME0")"
-echo 2999-01-01T00:00:00Z > "$FAKE/last-run"
-check lock-moves-other-seen "$(pin)" pass "$t/out" "SEEN by the run started at 2999-01-01T00:00:00Z"
+ran failure
+check lock-moves-other-seen "$(pin)" pass "$t/out" "SEEN by run 1, which printed the same verdict"
+ran success
+check lock-moves-other-seen-again "$(pin)" pass "$t/out" "SEEN by run 2, which printed the same verdict"
 check lock-moves-other-dispatched "$(EVENT=workflow_dispatch pin)" fail "$t/out" "VERDICT pin: STOPPED the pin of pallas $P1 moves"
-echo 2000-01-01T00:00:00Z > "$FAKE/last-run"
-check lock-moves-other-new "$(pin)" fail "$t/out" "VERDICT pin: STOPPED the pin of pallas $P1 moves"
-rm "$FAKE/last-run"
+check lock-moves-other-after-a-failed-read "$(CANDIDATE_PUSH_TOKEN='' pin)" fail "$t/out" "VERDICT pin: UNRESOLVED CANDIDATE_PUSH_TOKEN is empty"
+ran failure
+check lock-moves-other-after-another-verdict "$(pin)" fail "$t/out" "VERDICT pin: STOPPED the pin of pallas $P1 moves"
+rm "$FAKE/runs"
+# The latest run printed the verdict of the Dolos head before the one that stops.
+printf 'VERDICT pin: CURRENT up/dolos@leios-musashi at %s pins pallas %s\n' "$B0" "$P1" > "$t/out"
+ran success
+check lock-moves-other-first-sight "$(pin)" fail "$t/out" "VERDICT pin: STOPPED the pin of pallas $P1 moves"
+echo FAIL > "$FAKE/runs"
+check lock-moves-other-runs-unread "$(pin)" fail "$t/out" "UNRESOLVED the runs of pallas-pin.yml"
+printf '1 failure 2026-12-12T12:00:00Z\n' > "$FAKE/runs"
+rm "$FAKE/logs/1"
+check lock-moves-other-log-unread "$(pin)" fail "$t/out" "UNRESOLVED the log of run 1"
+rm "$FAKE/runs"
+echo "TEST mode-default WRONG" > "$t/out"
+ran failure
+check lock-moves-other-after-no-verdict "$(pin)" fail "$t/out" "VERDICT pin: STOPPED the pin of pallas $P1 moves"
+rm "$FAKE/runs"
 echo keeps > "$FAKE/cargo-mode"
 check lock-keeps-a-pin "$(pin)" fail "$t/out" "after the pin of $P1 at $T0"
 holds lock-keeps-a-pin-names-both "$t/out" grep -qE "VERDICT pin: STOPPED Cargo.lock pins pallas at ($P0 $P1|$P1 $P0) after" "$t/out"
@@ -265,12 +295,13 @@ check candidate-pending "$(pin)" pass "$t/out" "VERDICT pin: PENDING candidate $
 echo FAIL > "$FAKE/checks/$C0"
 check candidate-ci-passed-unread "$(pin)" fail "$t/out" "VERDICT pin: UNRESOLVED ci-passed of candidate $C0"
 echo "completed failure 2026-12-12T11:00:00Z" > "$FAKE/checks/$C0"
-check candidate-failed "$(pin)" fail "$t/out" "VERDICT pin: STOPPED candidate $C0 of pallas $P1 on up/dolos@leios-musashi at $T0 failed ci-passed"
-echo 2026-12-12T11:10:00Z > "$FAKE/last-run"
-check candidate-failed-seen "$(pin)" pass "$t/out" "SEEN by the run started at 2026-12-12T11:10:00Z"
-echo 2026-12-12T10:50:00Z > "$FAKE/last-run"
-check candidate-failed-new "$(pin)" fail "$t/out" "failed ci-passed"
-rm "$FAKE/last-run"
+check candidate-failed "$(pin)" fail "$t/out" \
+  "VERDICT pin: STOPPED candidate $C0 of pallas $P1 on up/dolos@leios-musashi at $T0 failed ci-passed at 2026-12-12T11:00:00Z"
+ran failure
+check candidate-failed-seen "$(pin)" pass "$t/out" "SEEN by run 1, which printed the same verdict"
+echo "completed failure 2026-12-12T11:30:00Z" > "$FAKE/checks/$C0"
+check candidate-failed-again "$(pin)" fail "$t/out" "failed ci-passed at 2026-12-12T11:30:00Z"
+rm "$FAKE/runs"
 
 # Propose
 echo "completed success 2026-12-12T11:00:00Z" > "$FAKE/checks/$C0"
@@ -279,9 +310,9 @@ reset_calls
 check propose-would-send "$(pin)" fail "$t/out" "VERDICT pin: WOULD-SEND $C0 to up/dolos@leios-musashi, its token can push: true"
 holds propose-would-send-dolos-unmoved "$t/out" test "$(ref_of up/dolos leios-musashi)" = "$T0"
 holds propose-would-send-token-read "$t/out" called "api repos/up/dolos -q .permissions.push GH_TOKEN=dolos-token"
-echo 2026-12-12T11:10:00Z > "$FAKE/last-run"
-check propose-would-send-seen "$(pin)" pass "$t/out" "SEEN by the run started at 2026-12-12T11:10:00Z"
-rm "$FAKE/last-run"
+ran failure
+check propose-would-send-seen "$(pin)" pass "$t/out" "SEEN by run 1, which printed the same verdict"
+rm "$FAKE/runs"
 echo false > "$FAKE/push/dolos-token"
 check propose-token-cannot-push "$(pin)" fail "$t/out" "VERDICT pin: WOULD-SEND $C0 to up/dolos@leios-musashi, its token can push: false"
 check propose-no-token "$(DOLOS_PUSH_TOKEN='' pin)" fail "$t/out" "its token can push: false"

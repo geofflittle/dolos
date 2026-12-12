@@ -10,6 +10,15 @@ read_api() {
 # Prints the commit at the head of branch $2 of repository $1, or nothing when the read fails.
 live_head() { read_api "repos/$1/git/ref/heads/$2" .object.sha; }
 
+# Prints the last verdict line the Pin step of run $2 of repository $1 printed, "none" when it printed none,
+# or nothing when the read fails.
+run_verdict() {
+  local log
+  log=$(gh run view "$2" -R "$1" --log 2>/dev/null) || return 0
+  awk -F '\t' '$1 == "Pin" && $2 == "Pin" && sub(/^[^ ]+ VERDICT pin: /, "VERDICT pin: ", $3) { last = $3 }
+    END { print (last == "" ? "none" : last) }' <<<"$log"
+}
+
 # Prints the state of the latest ci-passed check run of each suite at commit $2 in repository $1, or nothing when the read fails.
 # The state is "none", "pending" while any is unfinished, "success" when all succeeded or "failure" otherwise,
 # the last two followed by the latest time a deciding run completed.

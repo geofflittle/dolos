@@ -6,7 +6,7 @@
 # PIN_MODE is propose, the default, which prints the fast forward in place of making it, or apply.
 # PALLAS_SHA names a commit of the pallas branch to pin in place of its head, and EVENT the event that started the run.
 # CANDIDATE_PUSH_TOKEN pushes to CANDIDATE_REPO, DOLOS_PUSH_TOKEN to the Dolos branch, and gh reads with GH_TOKEN.
-# A stop or a fast forward to propose fails the first run that sees it and every dispatched run.
+# A stop or a fast forward to propose fails every dispatched run and every run after one that printed another verdict.
 # GIT_SERVER is the URL repositories are fetched from and pushed to, https://github.com when unset.
 set -uo pipefail
 export LC_ALL=C GIT_TERMINAL_PROMPT=0
@@ -26,17 +26,20 @@ verdict() { echo "VERDICT pin: $*"; }
 unresolved() { verdict "UNRESOLVED $*"; exit 1; }
 refused() { verdict "REFUSED $*"; exit 1; }
 indent() { sed 's/^/  /'; }
-# Prints the verdict after $1 for a stop or proposal that began at time $1, and fails unless the run is not dispatched
-# and the latest completed run of the workflow started after $1.
+# Prints the verdict of a stop or proposal, and fails unless the run is not dispatched and the latest completed run of
+# the workflow printed the same verdict.
 report() {
-  local since=$1 last
-  shift
-  verdict "$*"
+  local line="VERDICT pin: $*" run last
+  echo "$line"
   [ "${EVENT:-}" = workflow_dispatch ] && exit 1
-  last=$(read_api "repos/$candidate_repo/actions/workflows/$workflow/runs?status=completed&per_page=1" '.workflow_runs[0].created_at // "none"')
-  [ -n "$last" ] || { echo "UNRESOLVED the runs of $workflow"; exit 1; }
-  if [ "$last" != none ] && ! [[ $last < $since ]]; then echo "SEEN by the run started at $last"; exit 0; fi
-  exit 1
+  run=$(read_api "repos/$candidate_repo/actions/workflows/$workflow/runs?status=completed&per_page=1" '.workflow_runs[0].id // "none"')
+  [ -n "$run" ] || { echo "UNRESOLVED the runs of $workflow"; exit 1; }
+  [ "$run" != none ] || exit 1
+  last=$(run_verdict "$candidate_repo" "$run")
+  [ -n "$last" ] || { echo "UNRESOLVED the log of run $run"; exit 1; }
+  [ "$last" = "$line" ] || exit 1
+  echo "SEEN by run $run, which printed the same verdict"
+  exit 0
 }
 
 case $mode in propose | apply) ;; *) refused "PIN_MODE '$mode' is neither propose nor apply" ;; esac
@@ -68,7 +71,6 @@ echo "PALLAS $p"
 green=$(ci_passed "$pallas_repo" "$p")
 [ -n "$green" ] || unresolved "ci-passed of pallas $p"
 case $green in success\ *) ;; *) verdict "WAITING pallas $p has ci-passed $green"; exit 0 ;; esac
-since=${green#success }
 
 t=$(live_head "$dolos_repo" "$dolos_branch")
 [ -n "$t" ] || unresolved "head of $dolos"
@@ -78,9 +80,6 @@ lock=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$dolos_repo/co
 pins=$(lock_pins <<<"$lock")
 if [ "$pins" = "$p" ]; then verdict "CURRENT $dolos at $t pins pallas $p"; exit 0; fi
 echo "PINS ${pins//$'\n'/ }"
-t_at=$(read_api "repos/$dolos_repo/commits/$t" .commit.committer.date)
-[ -n "$t_at" ] || unresolved "commit $t of $dolos"
-[[ $t_at > $since ]] && since=$t_at
 name="candidate/pallas-$p/dolos-$t"
 listed=$(git ls-remote "$server/$candidate_repo.git" "refs/heads/$name" 2>/dev/null) || unresolved "branch $name of $candidate_repo"
 c=${listed%%[[:space:]]*}
@@ -96,16 +95,16 @@ if [ -z "$c" ]; then
   sed -E "\\|$entry| s|rev = \"[0-9a-f]{40}\"|rev = \"$p\"|" "$repo/Cargo.toml" > "$work/Cargo.toml" && mv "$work/Cargo.toml" "$repo/Cargo.toml"
   moved=$(grep -E "$entry" "$repo/Cargo.toml" | grep -cF "rev = \"$p\"")
   [ "$entries" -gt 0 ] && [ "$moved" = "$entries" ] \
-    || report "$since" "STOPPED $moved of the $entries $pallas_repo entries of Cargo.toml at $t moved to $p"
+    || report "STOPPED $moved of the $entries $pallas_repo entries of Cargo.toml at $t moved to $p"
   echo "ENTRIES $entries"
   (cd "$repo" && cargo +stable update --workspace --quiet) > "$work/cargo.log" 2>&1 \
     || { indent < "$work/cargo.log"; unresolved "cargo update of the pin of pallas $p at $t"; }
   if ! diff <(g show "$t:Cargo.lock" | lock_without_pallas) <(lock_without_pallas < "$repo/Cargo.lock") > "$work/lock.diff"; then
     indent < "$work/lock.diff"
-    report "$since" "STOPPED the pin of pallas $p moves Cargo.lock entries other than pallas at $t"
+    report "STOPPED the pin of pallas $p moves Cargo.lock entries other than pallas at $t"
   fi
   after=$(lock_pins < "$repo/Cargo.lock")
-  [ "$after" = "$p" ] || report "$since" "STOPPED Cargo.lock pins pallas at ${after//$'\n'/ } after the pin of $p at $t"
+  [ "$after" = "$p" ] || report "STOPPED Cargo.lock pins pallas at ${after//$'\n'/ } after the pin of $p at $t"
   g add Cargo.toml Cargo.lock
   GIT_AUTHOR_NAME=$bot GIT_AUTHOR_EMAIL=$bot_email GIT_COMMITTER_NAME=$bot GIT_COMMITTER_EMAIL=$bot_email \
     g commit -q -m "pin pallas $p of $pallas_branch" -m "- Cargo.toml, Cargo.lock: every pallas rev moves to ${p:0:8}" \
@@ -125,10 +124,9 @@ ci=$(ci_passed "$candidate_repo" "$c")
 [ -n "$ci" ] || unresolved "ci-passed of candidate $c"
 case $ci in
   success\ *) ;;
-  failure\ *) report "${ci#failure }" "STOPPED candidate $c of pallas $p on $dolos at $t failed ci-passed" ;;
+  failure\ *) report "STOPPED candidate $c of pallas $p on $dolos at $t failed ci-passed at ${ci#failure }" ;;
   *) verdict "PENDING candidate $c has ci-passed $ci"; exit 0 ;;
 esac
-passed=${ci#success }
 can_push=false
 if [ -n "${DOLOS_PUSH_TOKEN:-}" ]; then
   can_push=$(GH_TOKEN=$DOLOS_PUSH_TOKEN read_api "repos/$dolos_repo" .permissions.push)
@@ -137,8 +135,8 @@ fi
 now=$(live_head "$dolos_repo" "$dolos_branch")
 [ -n "$now" ] || unresolved "head of $dolos"
 [ "$now" = "$t" ] || { verdict "MOVED $dolos moved from $t to $now, the next run pins on it"; exit 0; }
-[ "$mode" = apply ] || report "$passed" "WOULD-SEND $c to $dolos, its token can push: $can_push"
-[ "$can_push" = true ] || report "$passed" "STOPPED the token for $dolos_repo cannot push: $can_push"
+[ "$mode" = apply ] || report "WOULD-SEND $c to $dolos, its token can push: $can_push"
+[ "$can_push" = true ] || report "STOPPED the token for $dolos_repo cannot push: $can_push"
 g fetch -q "$server/$candidate_repo.git" "+refs/heads/$name:refs/candidate" 2>/dev/null || unresolved "commits of $candidate_repo@$name"
 [ "$(g rev-parse refs/candidate)" = "$c" ] || unresolved "$candidate_repo@$name moved from $c"
 if out=$(push "$DOLOS_PUSH_TOKEN" "$server/$dolos_repo.git" "$c:refs/heads/$dolos_branch"); then
