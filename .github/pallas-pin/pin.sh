@@ -5,7 +5,7 @@
 # or fast forwards the Dolos branch to that commit once its ci-passed succeeded and the Dolos head has not moved.
 # PIN_MODE is propose, the default, which prints the fast forward in place of making it, or apply.
 # PALLAS_SHA names a commit of the pallas branch to pin in place of its head, and EVENT the event that started the run.
-# CANDIDATE_PUSH_TOKEN pushes to CANDIDATE_REPO, DOLOS_PUSH_TOKEN to the Dolos branch, and gh reads with GH_TOKEN.
+# CANDIDATE_PUSH_TOKEN pushes to CANDIDATE_REPO, DOLOS_PUSH_TOKEN updates the Dolos branch, and gh reads with GH_TOKEN.
 # A stop or a fast forward to propose fails every dispatched run and every run after one that printed another verdict.
 # GIT_SERVER is the URL repositories are fetched from and pushed to, https://github.com when unset.
 set -uo pipefail
@@ -49,13 +49,12 @@ trap 'rm -rf "$work"' EXIT
 repo="$work/dolos"
 git init -q "$repo"
 g() { git -C "$repo" "$@"; }
-# Pushes refspec $3 to repository URL $2 with token $1 and the push options after it, and prints git's report.
+# Pushes refspec $3 to repository URL $2 with token $1 and prints git's report.
 push() {
-  local auth token=$1 url=$2 refspec=$3
-  shift 3
-  auth=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
+  local auth
+  auth=$(printf 'x-access-token:%s' "$1" | base64 | tr -d '\n')
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-    g push --porcelain "$@" "$url" "$refspec" 2>&1
+    g push --porcelain "$2" "$3" 2>&1
 }
 
 if [ -n "${PALLAS_SHA:-}" ]; then
@@ -140,10 +139,17 @@ now=$(live_head "$dolos_repo" "$dolos_branch")
 [ "$can_push" = true ] || report "STOPPED the token for $dolos_repo cannot push: $can_push"
 g fetch -q "$server/$candidate_repo.git" "+refs/heads/$name:refs/candidate" 2>/dev/null || unresolved "commits of $candidate_repo@$name"
 [ "$(g rev-parse refs/candidate)" = "$c" ] || unresolved "$candidate_repo@$name moved from $c"
-if out=$(push "$DOLOS_PUSH_TOKEN" "$server/$dolos_repo.git" "$c:refs/heads/$dolos_branch" "--force-with-lease=refs/heads/$dolos_branch:$t"); then
+id=$(GH_TOKEN=$DOLOS_PUSH_TOKEN read_api "repos/$dolos_repo" .node_id)
+[ -n "$id" ] || unresolved "node id of $dolos_repo"
+# The update moves the branch only while it points at $t, and only to a descendant of it.
+# shellcheck disable=SC2016
+update='mutation($id: ID!, $name: GitRefname!, $before: GitObjectID!, $after: GitObjectID!) { updateRefs(input: {repositoryId: $id, refUpdates: [{name: $name, beforeOid: $before, afterOid: $after, force: false}]}) { clientMutationId } }'
+if out=$(GH_TOKEN=$DOLOS_PUSH_TOKEN gh api graphql -f query="$update" -f id="$id" -f name="refs/heads/$dolos_branch" -f before="$t" -f after="$c" 2>&1); then
   verdict "SENT $c to $dolos"
   exit 0
 fi
 indent <<<"$out"
-if grep -qF '[rejected]' <<<"$out"; then verdict "MOVED $dolos refused the fast forward to $c, the next run pins on its head"; exit 0; fi
-unresolved "push of $c to $dolos"
+now=$(live_head "$dolos_repo" "$dolos_branch")
+[ -n "$now" ] || unresolved "head of $dolos after the update to $c failed"
+[ "$now" = "$t" ] || { verdict "MOVED $dolos refused the fast forward to $c, the next run pins on its head"; exit 0; }
+unresolved "update of $dolos from $t to $c"

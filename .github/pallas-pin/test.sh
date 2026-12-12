@@ -101,6 +101,8 @@ T0=$(dg rev-parse HEAD)
 B0=$(dg rev-parse "$T0^")
 git clone -q --bare "$dl" "$server/up/dolos.git"
 git init -q --bare "$server/fork/dolos.git"
+# A fork shares its objects with the repository it forks, so up/dolos reads the objects of fork/dolos.
+echo "$server/fork/dolos.git/objects" > "$server/up/dolos.git/objects/info/alternates"
 
 # Prints the commit at the head of branch $2 of server repository $1, or nothing when there is none.
 ref_of() { git -C "$server/$1.git" rev-parse -q --verify "refs/heads/$2"; }
@@ -109,15 +111,39 @@ ref_of() { git -C "$server/$1.git" rev-parse -q --verify "refs/heads/$2"; }
 # are the lines of checks/<sha>, "status conclusion completed_at" with "-" for none, and FAIL makes the read fail.
 # The completed runs of the workflow are the lines of runs, "id conclusion created_at" newest first, FAIL makes the read
 # fail, and logs/<id> is the log of run <id> as gh run view prints it. push/<token> is what the repository read with that
-# token says of push, a failed read when absent. moves/<repo>/<branch> and rewinds/<repo>/<branch> each hold a count of
-# head reads, and the read that brings it to zero moves the branch on by one commit, or back to its parent, after
-# answering. Every call is logged with its token.
+# token says of push, a failed read when absent, and the node id of repository <repo> is R_<repo>. moves/<repo>/<branch>
+# and rewinds/<repo>/<branch> each hold a count of head reads, and the read that brings it to zero moves the branch on by
+# one commit, or back to its parent, after answering. The updateRefs mutation moves a ref only from the commit it names
+# and only to a descendant of it, and update-refs holding FAIL makes it fail. Every call is logged with its token.
 export FAKE="$t/fake"
 mkdir -p "$FAKE/bin" "$FAKE/checks" "$FAKE/push" "$FAKE/moves" "$FAKE/rewinds" "$FAKE/logs"
 cat > "$FAKE/bin/gh" <<'GH'
 #!/usr/bin/env bash
 printf '%s GH_TOKEN=%s\n' "$*" "${GH_TOKEN:-}" >> "$FAKE/calls"
 if [ "$1 $2" = "run view" ] && [ "$4 $6" = "-R --log" ]; then cat "$FAKE/logs/$3" 2>/dev/null; exit; fi
+if [ "$1 $2" = "api graphql" ]; then
+  shift 2
+  id="" name="" before="" after=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -f | -F)
+        case $2 in id=*) id=${2#id=} ;; name=*) name=${2#name=} ;; before=*) before=${2#before=} ;; after=*) after=${2#after=} ;; esac
+        shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  # Prints the GraphQL error $1 as gh does and fails.
+  error() { jq -n --arg m "$1" '{data: {updateRefs: null}, errors: [{message: $m}]}'; echo "gh: $1" >&2; exit 1; }
+  bare="$GIT_SERVER/${id#R_}.git"
+  [ "$(cat "$FAKE/update-refs" 2>/dev/null)" = FAIL ] && error "Something went wrong while executing your query"
+  [ -d "$bare" ] || error "Could not resolve to a node with the global id of '$id'"
+  current=$(git -C "$bare" rev-parse -q --verify "$name")
+  [ "$current" = "$before" ] || error "Something went wrong while executing your query"
+  git -C "$bare" merge-base --is-ancestor "$current" "$after" 2>/dev/null || error "rejecting non-fast forward update"
+  git -C "$bare" update-ref "$name" "$after" "$current" || error "Something went wrong while executing your query"
+  echo '{"data":{"updateRefs":{"clientMutationId":null}}}'
+  exit 0
+fi
 [ "$1" = api ] || exit 1
 shift
 path="" filter=""
@@ -174,7 +200,7 @@ body() {
       [[ $path =~ ^repos/[^/]+/[^/]+$ ]] || return 1
       f="$FAKE/push/${GH_TOKEN:-none}"
       [ -f "$f" ] || return 1
-      jq -n --argjson p "$(cat "$f")" '{permissions: {push: $p}}' ;;
+      jq -n --argjson p "$(cat "$f")" --arg id "R_${path#repos/}" '{node_id: $id, permissions: {push: $p}}' ;;
   esac
 }
 out=$(body) || { echo '{"message":"Not Found","status":"404"}'; exit 1; }
@@ -331,11 +357,14 @@ rm "$FAKE/push/dolos-token"
 check apply-token-unread "$(pin)" fail "$t/out" "VERDICT pin: STOPPED the token for up/dolos cannot push: unresolved"
 echo true > "$FAKE/push/dolos-token"
 mkdir -p "$FAKE/moves/up/dolos"
+# Every git push to the Dolos repository is refused, so only the updateRefs mutation moves its branch.
 printf '#!/bin/sh\necho "refused by a hook"\nexit 1\n' > "$server/up/dolos.git/hooks/pre-receive"
 chmod +x "$server/up/dolos.git/hooks/pre-receive"
-check apply-push-fails "$(pin)" fail "$t/out" "VERDICT pin: UNRESOLVED push of $C0 to up/dolos@leios-musashi"
-holds apply-push-fails-token-unprinted "$t/out" test -z "$(grep -e dolos-token -e "$(printf 'x-access-token:dolos-token' | base64)" "$t/out")"
-rm "$server/up/dolos.git/hooks/pre-receive"
+echo FAIL > "$FAKE/update-refs"
+check apply-update-fails "$(pin)" fail "$t/out" "VERDICT pin: UNRESOLVED update of up/dolos@leios-musashi from $T0 to $C0"
+holds apply-update-fails-unmoved "$t/out" test "$(ref_of up/dolos leios-musashi)" = "$T0"
+holds apply-update-fails-token-unprinted "$t/out" test -z "$(grep -e dolos-token -e "$(printf 'x-access-token:dolos-token' | base64)" "$t/out")"
+rm "$FAKE/update-refs"
 echo 2 > "$FAKE/moves/up/dolos/leios-musashi"
 check apply-refused-fast-forward "$(pin)" pass "$t/out" "VERDICT pin: MOVED up/dolos@leios-musashi refused the fast forward to $C0"
 T1=$(ref_of up/dolos leios-musashi)
@@ -349,8 +378,12 @@ echo 2 > "$FAKE/rewinds/up/dolos/leios-musashi"
 check apply-rewound-before-push "$(pin)" pass "$t/out" "VERDICT pin: MOVED up/dolos@leios-musashi refused the fast forward to $C0"
 holds apply-rewound-before-push-unmoved "$t/out" test "$(ref_of up/dolos leios-musashi)" = "$B0"
 git -C "$server/up/dolos.git" update-ref refs/heads/leios-musashi "$T0"
+reset_calls
 check apply-sent "$(pin)" pass "$t/out" "VERDICT pin: SENT $C0 to up/dolos@leios-musashi"
 holds apply-sent-dolos-moved "$t/out" test "$(ref_of up/dolos leios-musashi)" = "$C0"
+holds apply-sent-from-t-unforced "$t/out" called "force: false"
+holds apply-sent-by-the-dolos-token "$t/out" called "-f before=$T0 -f after=$C0 GH_TOKEN=dolos-token"
+rm "$server/up/dolos.git/hooks/pre-receive"
 check apply-current "$(pin)" pass "$t/out" "VERDICT pin: CURRENT up/dolos@leios-musashi at $C0 pins pallas $P1"
 
 # A candidate branch whose head is not built on the Dolos head it is named by
