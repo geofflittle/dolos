@@ -1,0 +1,57 @@
+name: Pallas pin
+run-name: Pallas pin ${{ inputs.pallas_sha }}
+
+# Moves the pallas pin of SundaeSwap-finance/dolos leios-musashi one step toward the green head of SundaeSwap-finance/pallas leios-musashi.
+
+on:
+  schedule:
+    - cron: "7,17,27,37,47,57 * * * *"
+  push:
+    branches: [pallas-pin]
+  workflow_dispatch:
+    inputs:
+      pallas_sha:
+        description: Full hash of a commit of pallas leios-musashi to pin in place of its head
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+
+concurrency:
+  group: pallas-pin
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pin:
+    name: Pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: pallas-pin
+    env:
+      PALLAS: SundaeSwap-finance/pallas@leios-musashi
+      DOLOS: SundaeSwap-finance/dolos@leios-musashi
+      CANDIDATE_REPO: ${{ github.repository }}
+      WORKFLOW: pallas-pin.yml
+      PIN_MODE: ${{ vars.PIN_MODE }}
+      PALLAS_SHA: ${{ inputs.pallas_sha }}
+      EVENT: ${{ github.event_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/pallas-pin
+      - name: Test
+        run: bash .github/pallas-pin/test.sh
+      - name: Pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_PUSH_TOKEN: ${{ secrets.CANDIDATE_PUSH_TOKEN }}
+          DOLOS_PUSH_TOKEN: ${{ secrets.DOLOS_PUSH_TOKEN }}
+        run: bash .github/pallas-pin/pin.sh
