@@ -1,0 +1,14 @@
+name: probe-target
+
+on:
+  push:
+    branches: [probe/never-exists]
+
+permissions:
+  contents: read
+
+jobs:
+  echo:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ref=$GITHUB_REF sha=$GITHUB_SHA event=$GITHUB_EVENT_NAME"
